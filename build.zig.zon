@@ -1,0 +1,7 @@
+.{
+    .name = .zranger,
+    .version = "0.1.0",
+    .fingerprint = 0x72c704bc2c43e3f,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "LICENSE", "README.md", "src" },
+}
