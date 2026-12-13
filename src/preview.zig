@@ -461,10 +461,18 @@ pub const Cache = struct {
         p.h = rows;
         const j = c.gpa.create(Job) catch return;
         var script: ?[]u8 = null;
-        if (s.use_preview_script and s.preview_script != null) {
-            const sp = util.expandTilde(c.gpa, s.preview_script.?, fm.home) catch null;
-            if (sp) |x| {
-                if (sys.access(x, sys.X_OK)) script = x else c.gpa.free(x);
+        if (s.use_preview_script) {
+            // Like ranger, an unset preview_script means scope.sh in the
+            // config directory, if there is one; otherwise the built-in
+            // previewers take ranger's bundled scope.sh's place.
+            var cb: [sys.PATH_MAX]u8 = undefined;
+            const configured: ?[]const u8 = s.preview_script orelse
+                if (!fm.args.clean) fm.confPath(&cb, "scope.sh") else null;
+            if (configured) |ps| {
+                const sp = util.expandTilde(c.gpa, ps, fm.home) catch null;
+                if (sp) |x| {
+                    if (sys.access(x, sys.X_OK)) script = x else c.gpa.free(x);
+                }
             }
         }
         j.* = .{
