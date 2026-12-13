@@ -313,14 +313,16 @@ pub fn hints(gpa: std.mem.Allocator, km: *const KeyMaps, node: *const Node, coll
         }
     }.lt;
     std.mem.sort(Hint, items, {}, byKey);
-    // groups by first byte of the key string
-    const Group = struct { start: usize, end: usize };
+    // Group by the first character of the key string (ranger's
+    // `hint[0][0]`), so "<C-x>" style keys share the '<' group.
+    const Group = struct { start: usize, end: usize, collapsed: bool = false };
     var groups: std.ArrayList(Group) = .empty;
     defer groups.deinit(gpa);
     var i: usize = 0;
     while (i < items.len) {
+        const first = firstChar(items[i].keys);
         var j = i + 1;
-        while (j < items.len and items[j].keys.len > 0 and items[i].keys.len > 0 and items[j].keys[0] == items[i].keys[0]) j += 1;
+        while (j < items.len and std.mem.eql(u8, firstChar(items[j].keys), first)) j += 1;
         const byAction = struct {
             fn lt(_: void, a: Hint, b: Hint) bool {
                 return std.mem.order(u8, a.action, b.action) == .lt;
@@ -330,27 +332,50 @@ pub fn hints(gpa: std.mem.Allocator, km: *const KeyMaps, node: *const Node, coll
         try groups.append(gpa, .{ .start = i, .end = j });
         i = j;
     }
-    const collapse = items.len > collapse_threshold;
-    var out: std.ArrayList(Hint) = .empty;
-    errdefer out.deinit(gpa);
+    // If there are too many hints, collapse groups into "...".
+    if (items.len > collapse_threshold) {
+        for (groups.items) |*g| g.collapsed = g.end - g.start > 1;
+    }
+    // Sort the groups by their first (displayed) action; stable, like
+    // Python's sorted().
     const GroupCtx = struct {
         items: []Hint,
+        fn key(c: @This(), g: Group) []const u8 {
+            return if (g.collapsed) "..." else c.items[g.start].action;
+        }
         fn lt(c: @This(), a: Group, b: Group) bool {
-            return std.mem.order(u8, c.items[a.start].action, c.items[b.start].action) == .lt;
+            return std.mem.order(u8, c.key(a), c.key(b)) == .lt;
         }
     };
     std.mem.sort(Group, groups.items, GroupCtx{ .items = items }, GroupCtx.lt);
+    var out: std.ArrayList(Hint) = .empty;
+    errdefer {
+        for (out.items) |h| gpa.free(h.keys);
+        out.deinit(gpa);
+    }
     for (groups.items) |g| {
-        if (collapse and g.end - g.start > 1) {
-            const k = try gpa.dupe(u8, items[g.start].keys[0..1]);
+        if (g.collapsed) {
+            const k = try gpa.dupe(u8, firstChar(items[g.start].keys));
+            errdefer gpa.free(k);
             try out.append(gpa, .{ .keys = k, .action = "..." });
         } else {
-            for (items[g.start..g.end]) |h| try out.append(gpa, .{ .keys = try gpa.dupe(u8, h.keys), .action = h.action });
+            for (items[g.start..g.end]) |h| {
+                const k = try gpa.dupe(u8, h.keys);
+                errdefer gpa.free(k);
+                try out.append(gpa, .{ .keys = k, .action = h.action });
+            }
         }
     }
     for (list.items) |h| gpa.free(h.keys);
     list.deinit(gpa);
     return out.toOwnedSlice(gpa);
+}
+
+/// The first UTF-8 encoded character of `s` (empty for an empty string).
+fn firstChar(s: []const u8) []const u8 {
+    if (s.len == 0) return s;
+    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch 1;
+    return s[0..@min(n, s.len)];
 }
 
 pub fn freeHints(gpa: std.mem.Allocator, hs: []Hint) void {
@@ -404,4 +429,46 @@ test "keymap bind/copy/buffer" {
     defer freeHints(gpa, hs);
     try std.testing.expectEqual(@as(usize, 1), hs.len);
     try std.testing.expectEqualStrings("g", hs[0].keys);
+}
+
+test "hints are grouped, collapsed and ordered like ranger" {
+    const gpa = std.testing.allocator;
+    var km = try KeyMaps.init(gpa);
+    defer km.deinit();
+    for ("rwx") |c| {
+        const u = [_]u8{ '+', 'u', c };
+        const g = [_]u8{ '+', 'g', c };
+        const o = [_]u8{ '+', c };
+        try km.bind(.browser, &u, "shell -f chmod u+x %s");
+        try km.bind(.browser, &g, "shell -f chmod g+x %s");
+        try km.bind(.browser, &o, "shell -f chmod +x %s");
+    }
+    try km.bind(.browser, "+X", "shell -f chmod +X %s");
+    try km.bind(.browser, "+<C-a>", "hint something");
+    const root = km.root(.browser);
+    var plus: ?*Node = null;
+    for (root.children.items) |c| {
+        var b: [32]u8 = undefined;
+        if (std.mem.eql(u8, term.keyName(@bitCast(c.key), &b), "+")) plus = c.node;
+    }
+    // 10 hints: not collapsed; groups ordered by their first action.
+    {
+        const hs = try hints(gpa, &km, plus.?, 10);
+        defer freeHints(gpa, hs);
+        try std.testing.expectEqual(@as(usize, 10), hs.len);
+        try std.testing.expectEqualStrings("X", hs[0].keys);
+        try std.testing.expectEqualStrings("r", hs[1].keys);
+        try std.testing.expectEqualStrings("gr", hs[4].keys);
+    }
+    // Over the threshold: multi-entry groups become "..." and sort first.
+    {
+        const hs = try hints(gpa, &km, plus.?, 5);
+        defer freeHints(gpa, hs);
+        try std.testing.expectEqual(@as(usize, 6), hs.len);
+        try std.testing.expectEqualStrings("g", hs[0].keys);
+        try std.testing.expectEqualStrings("...", hs[0].action);
+        try std.testing.expectEqualStrings("u", hs[1].keys);
+        try std.testing.expectEqualStrings("X", hs[2].keys);
+        try std.testing.expectEqualStrings("r", hs[3].keys);
+    }
 }

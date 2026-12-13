@@ -178,6 +178,32 @@ pub const UI = struct {
         ui.images.forget();
     }
 
+    /// After SIGCONT: the shell may have reset the terminal modes.
+    pub fn restoreAfterStop(ui: *UI) void {
+        if (!ui.active) return;
+        ui.t.active = false;
+        ui.t.enter();
+        ui.resize();
+        ui.scr.invalidate();
+    }
+
+    /// ranger's redraw_window (Ctrl-L): repaints everything.
+    pub fn redrawWindow(ui: *UI) void {
+        if (!ui.active) return;
+        ui.resize();
+        ui.scr.invalidate();
+    }
+
+    /// Puts text into the terminal's clipboard (OSC 52).
+    pub fn osc52(ui: *UI, a: Allocator, text: []const u8) void {
+        if (!ui.active) return;
+        const enc = std.base64.standard.Encoder;
+        const buf = a.alloc(u8, enc.calcSize(text.len)) catch return;
+        ui.t.write("\x1b]52;c;");
+        ui.t.write(enc.encode(buf, text));
+        ui.t.write("\x07");
+    }
+
     pub fn hasBrightColors(ui: *const UI) bool {
         return !ui.t.caps.is_linux_console;
     }
@@ -362,7 +388,7 @@ pub const UI = struct {
         if (!ui.active) return;
         const s = &fm.cfg.eff;
         ui.scr.clear();
-        ui.scr.setCursor(0, 0, false);
+        ui.scr.resetCursor();
         const h = ui.rows();
         const w = ui.cols();
         if (h < 2 or w < 2) return;
@@ -386,7 +412,7 @@ pub const UI = struct {
             if (s.status_bar_on_top) ui.drawStatusbar(fm, .{ .x = 0, .y = status_y, .w = w, .h = 1 });
         } else {
             ui.drawStatusbar(fm, .{ .x = 0, .y = status_y, .w = w, .h = 1 });
-            if (s.show_cursor and !ui.pager_visible and !ui.taskview_visible) ui.placeBrowserCursor(fm);
+            if (!ui.pager_visible and !ui.taskview_visible) ui.placeBrowserCursor(fm, s.show_cursor);
         }
         ui.updateTitle(fm);
     }
@@ -974,7 +1000,6 @@ pub const UI = struct {
         }
         const size_opts: util.SizeOpts = .{ .binary = s.binary_size_prefix, .bytes = s.size_in_bytes };
         const show_tags = col.main or s.display_tags_in_all_columns;
-        const lm = commands.linemodeFor(fm, d);
         var line: usize = 0;
         while (line < r.h) : (line += 1) {
             const i = line + d.scroll_begin;
@@ -984,6 +1009,7 @@ pub const UI = struct {
             const full = d.entryPath(e, &pb);
             const tag = fm.tags.get(full);
             const y = r.y + line;
+            const lm = commands.linemodeOf(fm, d, e, full);
 
             // colors
             var ctx = base;
@@ -1035,29 +1061,23 @@ pub const UI = struct {
             }
             // tag marker
             if (show_tags and r.w > 2 and space > 3) {
-                var tb: [4]u8 = undefined;
-                const mark: []const u8 = if (tag) |t| tb[0..1] else " ";
+                var tb: [1]u8 = .{' '};
                 if (tag) |t| tb[0] = t;
-                _ = ui.scr.text(x, y, mark, style(fm, ctx.with(.{ .tag_marker = true })), 1);
+                _ = ui.scr.text(x, y, &tb, style(fm, ctx.with(.{ .tag_marker = true })), 1);
                 x += 1;
                 space -= 1;
             }
-            // infostring
-            var info_buf: [96]u8 = undefined;
+            // infostring: the linemode's, or the default (size) one in the main column
+            var info_buf: [256]u8 = undefined;
+            var info_out: [260]u8 = undefined;
             var info: []const u8 = "";
-            var info_ctx = ctx.with(.{ .infostring = true });
-            switch (lm) {
-                .filename => {
-                    if (col.main and s.display_size_in_main_column) {
-                        const cum: ?u64 = if (e.is_dir) fm.cumulative.get(full) else null;
-                        info = dirmod.infostring(&info_buf, e, s.automatically_count_files, size_opts, cum);
-                        if (info.len > space) info = "";
-                    }
-                },
-                else => {
-                    info = commands.linemodeInfo(fm, lm, e, full, &info_buf, size_opts);
-                    info_ctx = ctx.with(.{ .infostring = true });
-                },
+            if (commands.linemodeInfo(fm, lm, e, full, &info_buf, size_opts)) |data| {
+                if (data.len > 0) info = std.fmt.bufPrint(&info_out, " {s}", .{data}) catch "";
+                info = util.sanitizeInto(&info_buf, info);
+            } else if (col.main and s.display_size_in_main_column) {
+                const cum: ?u64 = if (e.is_dir) fm.cumulative.get(full) else null;
+                info = dirmod.infostring(&info_buf, e, s.automatically_count_files, size_opts, cum);
+                if (unicode.width(info) > space) info = "";
             }
             const info_w = unicode.width(info);
             var has_info = false;
@@ -1084,7 +1104,7 @@ pub const UI = struct {
                 x += 1;
             }
             if (has_info) {
-                _ = ui.scr.text(x, y, info, style(fm, info_ctx), info_w);
+                _ = ui.scr.text(x, y, info, style(fm, ctx.with(.{ .infostring = true })), info_w);
             }
         }
     }
@@ -1097,25 +1117,39 @@ pub const UI = struct {
     }
 
     /// ranger's _draw_text_display: keeps the extension when truncating.
-    fn ellipsize(buf: []u8, text: []const u8, space: usize, uni: bool) []const u8 {
-        const ell: []const u8 = if (uni) "…" else "~";
-        const tw = unicode.width(text);
-        if (tw <= space) return text;
-        const ext = std.fs.path.extension(text);
+    pub fn ellipsize(buf: []u8, text: []const u8, space: usize, uni: bool) []const u8 {
+        const ell: []const u8 = if (uni) "\u{2026}" else "~";
+        const ell_w: usize = 1;
+        if (unicode.width(text) <= space) return text;
+        const ext = splitext(text);
         const ext_w = unicode.width(ext);
         var w = std.Io.Writer.fixed(buf);
-        if (ext_w > 0 and ext_w < space) {
-            const keep = @max(1, space -| ext_w -| 1);
-            w.writeAll(unicode.truncate(text, keep)) catch {};
-            w.writeAll(ell) catch {};
-            w.writeAll(ext) catch {};
-            const out = w.buffered();
-            if (unicode.width(out) <= space) return out;
-            w = std.Io.Writer.fixed(buf);
-        }
-        w.writeAll(unicode.truncate(text, space -| 1)) catch {};
+        w.writeAll(unicode.truncate(text, @max(1, space -| ext_w -| ell_w))) catch {};
         w.writeAll(ell) catch {};
-        return w.buffered();
+        w.writeAll(ext) catch {};
+        const out = w.buffered();
+        if (unicode.width(out) <= space) return out;
+        // truncate again if still too long
+        const keep = unicode.truncate(out, space -| ell_w);
+        const m = keep.len;
+        if (m + ell.len > buf.len) return keep;
+        @memcpy(buf[m .. m + ell.len], ell);
+        return buf[0 .. m + ell.len];
+    }
+
+    /// The extension as Python's os.path.splitext finds it.
+    fn splitext(p: []const u8) []const u8 {
+        const dot = std.mem.findScalarLast(u8, p, '.') orelse return "";
+        var name_start: usize = 0;
+        if (std.mem.findScalarLast(u8, p, '/')) |sep| {
+            if (dot < sep) return "";
+            name_start = sep + 1;
+        }
+        var i = name_start;
+        while (i < dot) : (i += 1) {
+            if (p[i] != '.') return p[dot..];
+        }
+        return "";
     }
 
     /// Draws a file preview; returns true if an image is displayed.
@@ -1232,13 +1266,13 @@ pub const UI = struct {
         }
     }
 
-    fn placeBrowserCursor(ui: *UI, fm: *FM) void {
+    fn placeBrowserCursor(ui: *UI, fm: *FM, visible: bool) void {
         if (ui.n_columns == 0) return;
         const c = ui.columns[ui.main_column];
         const d = fm.thisdir();
         if (!d.content_loaded) return;
         const y = c.rect.y + (d.pointer -| d.scroll_begin);
-        ui.scr.setCursor(c.rect.x, y, true);
+        ui.scr.setCursor(c.rect.x, y, visible);
     }
 
     // ---- status bar -------------------------------------------------------
@@ -1518,8 +1552,9 @@ pub const UI = struct {
                 return;
             }
             if (!pressed1) return;
-            // tabs on the right
-            if (fm.tabs.count() > 1) {
+            // Tabs on the right. Like ranger, the area is hit-tested even
+            // with a single (undrawn) tab.
+            {
                 var lb: [256]i32 = undefined;
                 const list = fm.tabList(&lb);
                 var pos: usize = ui.cols() -| 1;

@@ -138,6 +138,23 @@ pub const Tags = struct {
 };
 
 pub const Bookmarks = struct {
+    /// ranger's update_path after a rename: bookmarks of `old` and of paths
+    /// below it follow. True if any changed (the caller saves).
+    pub fn updatePath(b: *Bookmarks, old: []const u8, new: []const u8) bool {
+        b.updateIfOutdated();
+        var changed = false;
+        for (b.map.values()) |*v| {
+            const p = v.*;
+            const below = p.len > old.len and std.mem.startsWith(u8, p, old) and p[old.len] == '/';
+            if (!std.mem.eql(u8, p, old) and !below) continue;
+            const np = std.mem.concat(b.gpa, u8, &.{ new, p[old.len..] }) catch continue;
+            b.gpa.free(p);
+            v.* = np;
+            changed = true;
+        }
+        return changed;
+    }
+
     gpa: std.mem.Allocator,
     path: ?[]u8 = null,
     /// key -> path; '`' is stored as '\''.

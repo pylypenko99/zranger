@@ -19,6 +19,8 @@ pub const Console = struct {
     gpa: std.mem.Allocator,
     visible: bool = false,
     prompt: []const u8 = ":",
+    /// Owns the prompt text (callers pass temporary strings).
+    prompt_buf: []u8 = &.{},
     line: std.ArrayList(u8) = .empty,
     /// Byte offset of the cursor in `line`.
     pos: usize = 0,
@@ -45,6 +47,7 @@ pub const Console = struct {
     }
 
     pub fn deinit(c: *Console) void {
+        c.gpa.free(c.prompt_buf);
         c.line.deinit(c.gpa);
         c.copy.deinit(c.gpa);
         c.backup.deinit(c.gpa);
@@ -75,7 +78,11 @@ pub const Console = struct {
     }
 
     pub fn open(c: *Console, string: []const u8, prompt: ?[]const u8, position: ?usize) void {
-        c.prompt = prompt orelse ":";
+        if (c.gpa.dupe(u8, prompt orelse ":")) |p| {
+            c.gpa.free(c.prompt_buf);
+            c.prompt_buf = p;
+            c.prompt = p;
+        } else |_| c.prompt = ":";
         c.allow_close = false;
         c.clearTabs();
         c.line.clearRetainingCapacity();
@@ -342,10 +349,16 @@ pub const Console = struct {
     /// Installs completion candidates; the original line becomes entry 0.
     pub fn setTabs(c: *Console, candidates: [][]u8) void {
         c.clearTabs();
+        defer c.gpa.free(candidates);
         var l: std.ArrayList([]u8) = .empty;
-        l.append(c.gpa, c.gpa.dupe(u8, c.line.items) catch return) catch return;
-        for (candidates) |s| l.append(c.gpa, s) catch c.gpa.free(s);
-        c.gpa.free(candidates);
+        const orig = c.gpa.dupe(u8, c.line.items) catch null;
+        if (orig == null or l.ensureTotalCapacity(c.gpa, candidates.len + 1) == error.OutOfMemory) {
+            if (orig) |o| c.gpa.free(o);
+            for (candidates) |s| c.gpa.free(s);
+            return;
+        }
+        l.appendAssumeCapacity(orig.?);
+        for (candidates) |s| l.appendAssumeCapacity(s);
         c.tab_list = l;
         c.tab_index = 0;
     }

@@ -9,6 +9,9 @@ const mime = @import("mime.zig");
 const regex = @import("regex.zig");
 const config = @import("config.zig");
 
+/// ranger's linemodes (core/linemode.py).
+pub const Linemode = enum { filename, fileinfo, mtime, sizemtime, humanreadablemtime, sizehumanreadablemtime, permissions, metatitle };
+
 pub const COUNT_UNKNOWN: i32 = -1;
 pub const COUNT_ERROR: i32 = -2;
 
@@ -314,6 +317,8 @@ pub const Directory = struct {
     narrow: ?std.StringHashMapUnmanaged(void) = null,
     inode_filter: [3]u8 = .{ 0, 0, 0 },
     flat: i32 = 0,
+    /// Set by `:linemode`; null = decided per entry by `default_linemode` rules.
+    linemode: ?Linemode = null,
 
     marked_count: usize = 0,
     cycle_list: std.ArrayList(u32) = .empty,
@@ -409,6 +414,17 @@ pub const Directory = struct {
             d.has_pointed = true;
         }
         return false;
+    }
+
+    /// Points at `name` now if it is listed, else once it appears (after
+    /// the next load; ranger sets pointed_obj to a new File).
+    pub fn pointToLater(d: *Directory, name: []const u8) void {
+        if (d.content_loaded) {
+            if (d.findByName(name)) |i| d.pointer = i;
+        }
+        d.pointed.clearRetainingCapacity();
+        d.pointed.appendSlice(d.gpa, name) catch return;
+        d.has_pointed = true;
     }
 
     /// Re-finds the pointed entry by name after the list changed.
@@ -656,6 +672,30 @@ pub const Directory = struct {
     }
 
     // ---- filters ----
+
+    /// Installs a compiled temporary filter (scout).
+    pub fn setTempFilterRegex(d: *Directory, re: ?regex.Regex) void {
+        if (d.temp_filter) |*r| r.deinit();
+        d.temp_filter = re;
+        d.filter_dirty = true;
+    }
+
+    /// ranger's `Directory.filter = regex` with a compiled regex (scout -p).
+    pub fn setNameFilterRegex(d: *Directory, re: ?regex.Regex) !void {
+        const top: ?*Filter = if (d.filter_stack.items.len > 0) d.filter_stack.items[d.filter_stack.items.len - 1] else null;
+        if (top != null and top.?.kind == .name) {
+            _ = d.filter_stack.pop();
+            top.?.destroy(d.gpa);
+        }
+        d.filter_dirty = true;
+        var r = re orelse return;
+        const f = d.gpa.create(Filter) catch |e| {
+            r.deinit();
+            return e;
+        };
+        f.* = .{ .kind = .name, .re = r, .text = d.gpa.dupe(u8, r.source) catch &.{} };
+        try d.pushFilter(f);
+    }
 
     pub fn setTempFilter(d: *Directory, pattern: ?[]const u8, icase: bool) !void {
         if (d.temp_filter) |*r| r.deinit();

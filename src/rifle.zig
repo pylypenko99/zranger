@@ -175,6 +175,20 @@ pub const Rifle = struct {
         return r.executables.?.contains(name);
     }
 
+    /// Sorted names of the executables in PATH (ranger's get_executables).
+    pub fn executableNames(r: *Rifle, a: std.mem.Allocator) ![]const []const u8 {
+        r.loadExecutables();
+        var out: std.ArrayList([]const u8) = .empty;
+        var it = r.executables.?.keyIterator();
+        while (it.next()) |k| try out.append(a, k.*);
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        return out.items;
+    }
+
     /// Forgets the cached list of executables (e.g. after PATH changes).
     pub fn rescan(r: *Rifle) void {
         if (r.executables) |*e| e.deinit(r.gpa);

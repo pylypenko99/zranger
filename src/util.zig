@@ -203,6 +203,69 @@ pub fn safePath(gpa: std.mem.Allocator, dst: []const u8) ![]u8 {
     }
 }
 
+/// paste_ext's make_safe_path: like safePath but keeps the extension
+/// ("a.txt" -> "a_.txt" -> "a_0.txt" ...).
+pub fn safePathExt(gpa: std.mem.Allocator, dst: []const u8) ![]u8 {
+    if (!sys.exists(dst)) return gpa.dupe(u8, dst);
+    const ext = splitExt(dst);
+    var name: []const u8 = dst[0 .. dst.len - ext.len];
+    var owned: ?[]u8 = null;
+    defer if (owned) |o| gpa.free(o);
+    if (!std.mem.endsWith(u8, name, "_")) {
+        owned = try std.mem.concat(gpa, u8, &.{ name, "_" });
+        name = owned.?;
+        const c = try std.mem.concat(gpa, u8, &.{ name, ext });
+        if (!sys.exists(c)) return c;
+        gpa.free(c);
+    }
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        const c = try gpa.print("{s}{d}{s}", .{ name, n, ext });
+        if (!sys.exists(c)) return c;
+        gpa.free(c);
+    }
+}
+
+/// The extension (with the dot) as Python's os.path.splitext finds it.
+pub fn splitExt(p: []const u8) []const u8 {
+    const dot = std.mem.findScalarLast(u8, p, '.') orelse return "";
+    var start: usize = 0;
+    if (std.mem.findScalarLast(u8, p, '/')) |sep| {
+        if (dot < sep) return "";
+        start = sep + 1;
+    }
+    var i = start;
+    while (i < dot) : (i += 1) {
+        if (p[i] != '.') return p[dot..];
+    }
+    return "";
+}
+
+/// ranger's shell_escape: backslashes before shell metacharacters, or
+/// single quotes when the string has characters that cannot be escaped.
+pub fn shellEscape(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
+    var quote = false;
+    while (it.nextCodepoint()) |cp| {
+        if ((cp < 32 and cp != 9) or (cp >= 127 and cp < 256)) {
+            quote = true;
+            break;
+        }
+    }
+    if (quote) {
+        try out.append(gpa, '\'');
+        for (s) |c| {
+            if (c == '\'') try out.appendSlice(gpa, "'\\''") else try out.append(gpa, c);
+        }
+        try out.append(gpa, '\'');
+        return;
+    }
+    for (s) |c| {
+        if (std.mem.findScalar(u8, " '\"`&|;#$!()[]<>\t\\", c) != null) try out.append(gpa, '\\');
+        try out.append(gpa, c);
+    }
+}
+
 /// Quotes a string for /bin/sh using single quotes.
 pub fn shellQuote(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     var safe = s.len > 0;

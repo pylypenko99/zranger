@@ -384,6 +384,15 @@ pub const Cache = struct {
         return c.map.get(path);
     }
 
+    /// Forgets the preview of one file (ranger's update_preview). Returns
+    /// false if there was none.
+    pub fn remove(c: *Cache, path: []const u8) bool {
+        const kv = c.map.fetchRemove(path) orelse return false;
+        if (kv.value.job) |j| j.owner = null;
+        kv.value.destroy(c.gpa);
+        return true;
+    }
+
     /// Returns the preview for `path`, starting a background job when it is
     /// missing or outdated. `e` (if given) provides the cached stat.
     pub fn request(c: *Cache, fm: *FM, path: []const u8, e: ?*const dirmod.Entry, cols: usize, rows: usize) ?*Preview {
@@ -691,7 +700,7 @@ pub const Job = struct {
             if (j.preview_images) "True" else "False",
         };
         const cargv = a.allocSentinel(?[*:0]const u8, argv.len, null) catch return false;
-        for (argv, 0..) |s, i| cargv[i] = (a.dupeZ(u8, s) catch return false).ptr;
+        for (argv, 0..) |s, i| cargv[i] = (a.dupeSentinel(u8, s, 0) catch return false).ptr;
         const envp = j.envp orelse return false;
         const fds = sys.pipe() catch return false;
         const pid = sys.fork() catch {
@@ -709,7 +718,7 @@ pub const Job = struct {
             }
             sys.setSignalDefault(.PIPE);
             sys.setSignalDefault(.INT);
-            _ = sys.execve(cargv[0].?, cargv, envp);
+            sys.execve(cargv[0].?, cargv, envp) catch {};
             sys.exit(127);
         }
         sys.close(fds[1]);
@@ -890,7 +899,7 @@ test "ansi text" {
     const t = try Text.fromAnsi(gpa, "a\x1b[31mred\x1b[0m\tx\nline2\n", false);
     defer t.release();
     try std.testing.expectEqual(@as(usize, 2), t.lines.len);
-    try std.testing.expectEqual(@as(u32, 5), t.lines[0].width);
+    try std.testing.expectEqual(@as(u32, 9), t.lines[0].width);
     try std.testing.expectEqual(@as(u32, 3), t.lines[0].seg_len);
     try std.testing.expectEqualStrings("red", t.buf[t.segs[1].off .. t.segs[1].off + t.segs[1].len]);
     try std.testing.expect(t.segs[1].style.fg.eql(.{ .idx = 1 }));

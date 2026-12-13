@@ -19,6 +19,10 @@ pub const Task = struct {
     srcs: [][]u8,
     dest: []u8,
     overwrite: bool = false,
+    /// paste_ext: safe names keep the extension ("name_.ext", "name_0.ext")
+    keep_ext: bool = false,
+    /// Set by the runner; the task waits between files while it is true.
+    paused: ?*const std.atomic.Value(bool) = null,
     description: []u8 = &.{},
     /// For trash: the deletion date "YYYY-MM-DDThh:mm:ss" (local time).
     date: [19]u8 = @splat('0'),
@@ -111,6 +115,13 @@ pub const Task = struct {
 
     fn progress(t: *Task, n: u64) void {
         _ = t.done.fetchAdd(n, .monotonic);
+        if (t.paused) |p| {
+            while (p.load(.acquire) and !t.cancelled()) sys.sleepMs(50);
+        }
+    }
+
+    fn safeName(t: *Task, base: []const u8) ![]u8 {
+        return if (t.keep_ext) util.safePathExt(t.gpa, base) else util.safePath(t.gpa, base);
     }
 
     // ------------------------------------------------------------------
@@ -176,7 +187,7 @@ pub const Task = struct {
             @memcpy(out[0..base_dst.len], base_dst);
             return out[0..base_dst.len];
         }
-        const p = util.safePath(t.gpa, base_dst) catch return null;
+        const p = t.safeName(base_dst) catch return null;
         defer t.gpa.free(p);
         if (p.len > out.len) return null;
         @memcpy(out[0..p.len], p);
@@ -214,7 +225,7 @@ pub const Task = struct {
                 return null;
             }
         }
-        const p = util.safePath(t.gpa, base) catch return null;
+        const p = t.safeName(base) catch return null;
         defer t.gpa.free(p);
         sys.mkdir(p, 0o700) catch |e| {
             t.addError("{s}: {s}", .{ p, sys.describe(e) });
@@ -557,6 +568,8 @@ pub const Runner = struct {
     wake_fd: sys.fd_t,
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
+    /// ranger's loader.pause(): tasks wait between files
+    paused: std.atomic.Value(bool) = .init(false),
     next_id: u32 = 1,
 
     pub fn init(gpa: std.mem.Allocator) !*Runner {
@@ -605,6 +618,7 @@ pub const Runner = struct {
             }
             const t = r.queue.orderedRemove(0);
             r.current = t;
+            t.paused = &r.paused;
             r.lock.unlock();
             if (!t.cancelled()) t.run() else t.state.store(.cancelled, .release);
             r.lock.lock();
@@ -631,6 +645,13 @@ pub const Runner = struct {
         out.clearRetainingCapacity();
         if (r.current) |c| out.append(r.gpa, c) catch {};
         out.appendSlice(r.gpa, r.queue.items) catch {};
+    }
+
+    /// Toggles pausing; returns the new state.
+    pub fn togglePause(r: *Runner) bool {
+        const now = !r.paused.load(.acquire);
+        r.paused.store(now, .release);
+        return now;
     }
 
     pub fn count(r: *Runner) usize {

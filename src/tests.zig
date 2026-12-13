@@ -1,23 +1,20 @@
+const std = @import("std");
+
 test {
-    _ = @import("sys.zig");
-    _ = @import("unicode.zig");
-    _ = @import("screen.zig");
-    _ = @import("term.zig");
-    _ = @import("regex.zig");
-    _ = @import("util.zig");
-    _ = @import("timefmt.zig");
-    _ = @import("users.zig");
-    _ = @import("mime.zig");
-    _ = @import("config.zig");
-    _ = @import("colorscheme.zig");
-    _ = @import("dir.zig");
-    _ = @import("loader.zig");
-    _ = @import("fileops.zig");
-    _ = @import("keys.zig");
-    _ = @import("rifle.zig");
-    _ = @import("history.zig");
-    _ = @import("persist.zig");
-    _ = @import("direction.zig");
-    _ = @import("console.zig");
-    _ = @import("watch.zig");
+    const modules = .{
+        @import("sys.zig"),        @import("unicode.zig"),   @import("screen.zig"),
+        @import("term.zig"),       @import("regex.zig"),     @import("util.zig"),
+        @import("timefmt.zig"),    @import("users.zig"),     @import("mime.zig"),
+        @import("config.zig"),     @import("colorscheme.zig"), @import("dir.zig"),
+        @import("loader.zig"),     @import("fileops.zig"),   @import("keys.zig"),
+        @import("rifle.zig"),      @import("history.zig"),   @import("persist.zig"),
+        @import("direction.zig"),  @import("console.zig"),   @import("watch.zig"),
+        @import("commands.zig"),   @import("actions.zig"),   @import("builtins.zig"),
+        @import("pyeval.zig"),     @import("pypath.zig"),    @import("metadata.zig"),
+        @import("docs.zig"),       @import("fm.zig"),        @import("ui.zig"),
+        @import("preview.zig"),    @import("image.zig"),     @import("imgview.zig"),
+        @import("archive.zig"),    @import("highlight.zig"), @import("signals.zig"),
+        @import("main.zig"),
+    };
+    inline for (modules) |m| std.testing.refAllDecls(m);
 }

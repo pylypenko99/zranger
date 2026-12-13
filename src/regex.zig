@@ -39,6 +39,9 @@ pub const Regex = struct {
     /// Pattern begins with ^ (enables a fast path).
     anchored: bool,
     source: []const u8,
+    /// Inverts the match (scout -v; ranger builds `^(?:(?!re).)*$`, which
+    /// needs lookarounds). A negated regex "matches" with an empty match at 0.
+    negate: bool = false,
 
     pub fn compile(gpa: std.mem.Allocator, pattern: []const u8, icase_in: bool) Error!Regex {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -68,6 +71,13 @@ pub const Regex = struct {
         r.arena.deinit();
     }
 
+    /// An independent copy (recompiled from the source).
+    pub fn clone(r: *const Regex, gpa: std.mem.Allocator) Error!Regex {
+        var c = try compile(gpa, r.source, r.icase);
+        c.negate = r.negate;
+        return c;
+    }
+
     pub fn isMatch(r: *const Regex, input: []const u8) bool {
         return r.find(input) != null;
     }
@@ -76,6 +86,12 @@ pub const Regex = struct {
 
     /// Leftmost match (end position is the first accepting position).
     pub fn find(r: *const Regex, input: []const u8) ?Match {
+        const m = r.findRaw(input);
+        if (!r.negate) return m;
+        return if (m == null) .{ .start = 0, .end = 0 } else null;
+    }
+
+    fn findRaw(r: *const Regex, input: []const u8) ?Match {
         var stack_buf: [4096]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
         const n = r.prog.len;

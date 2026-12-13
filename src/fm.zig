@@ -27,6 +27,7 @@ const mime = @import("mime.zig");
 const ui_mod = @import("ui.zig");
 const preview = @import("preview.zig");
 const commands = @import("commands.zig");
+const signals = @import("signals.zig");
 
 pub const Directory = dirmod.Directory;
 pub const Entry = dirmod.Entry;
@@ -51,10 +52,36 @@ pub const Args = struct {
 
 pub const Mode = enum { normal, visual };
 
+/// What `n` searches for: a regex (scout, `/`) or plain text
+/// (search_file with regexp=False).
+pub const LastSearch = union(enum) {
+    re: regex.Regex,
+    text: []u8,
+
+    pub fn deinit(ls: *LastSearch, gpa: Allocator) void {
+        switch (ls.*) {
+            .re => |*r| r.deinit(),
+            .text => |t| gpa.free(t),
+        }
+    }
+
+    pub fn matches(ls: *const LastSearch, name: []const u8) bool {
+        return switch (ls.*) {
+            .re => |*r| r.isMatch(name),
+            .text => |t| std.mem.find(u8, name, t) != null,
+        };
+    }
+};
+
 pub const Tab = struct {
     path: []u8,
     history: History,
-    last_search: ?[]u8 = null,
+    last_search: ?LastSearch = null,
+
+    pub fn setLastSearch(t: *Tab, gpa: Allocator, val: LastSearch) void {
+        if (t.last_search) |*ls| ls.deinit(gpa);
+        t.last_search = val;
+    }
 
     pub fn create(gpa: Allocator, path: []const u8, max_history: ?usize) !*Tab {
         const t = try gpa.create(Tab);
@@ -65,7 +92,7 @@ pub const Tab = struct {
     pub fn destroy(t: *Tab, gpa: Allocator) void {
         gpa.free(t.path);
         t.history.deinit(gpa);
-        if (t.last_search) |s| gpa.free(s);
+        if (t.last_search) |*ls| ls.deinit(gpa);
         gpa.destroy(t);
     }
 
@@ -133,10 +160,18 @@ pub const FM = struct {
     previous_selection: std.StringHashMapUnmanaged(void) = .empty,
 
     search_method: []const u8 = "ctime",
-    search_forward: bool = false,
+
+    /// State of the command machinery (aliases, linemode rules, metadata).
+    cmds: commands.State = .{},
+    /// Keys typed before this time are dropped (ranger's block_input).
+    block_input_until: i64 = 0,
+    /// Generation of directory loads (results of older loads are dropped).
+    load_counter: u32 = 0,
 
     msg: ?Message = null,
     log: std.ArrayList([]u8) = .empty,
+    /// --logfile: log lines are also written here.
+    log_fd: sys.fd_t = -1,
 
     console: Console,
     ui: ui_mod.UI,
@@ -241,6 +276,7 @@ pub const FM = struct {
         for (self.log.items) |l| gpa.free(l);
         self.log.deinit(gpa);
         self.console.deinit();
+        self.cmds.deinit(gpa);
         self.ui.deinit();
         self.zombies.deinit(gpa);
         var cit = self.cumulative.keyIterator();
@@ -283,14 +319,37 @@ pub const FM = struct {
     }
 
     pub fn notifyEx(self: *FM, bad: bool, comptime fmt: []const u8, args: anytype) void {
-        const text = std.fmt.allocPrint(self.gpa, fmt, args) catch return;
-        // the status bar shows one line
-        for (text) |*c| {
-            if (c.* == '\n') c.* = ' ';
+        const raw = std.fmt.allocPrint(self.gpa, fmt, args) catch return;
+        defer self.gpa.free(raw);
+        self.addLog(if (bad) "ERRO" else "INFO", raw);
+        if (!self.ui.active) {
+            // before the UI starts (rc.conf errors) ranger prints the text
+            sys.writeAll(1, raw) catch {};
+            sys.writeAll(1, "\n") catch {};
+            return;
         }
-        self.addLog(if (bad) "ERRO" else "INFO", text);
+        // the status bar shows one line: ranger joins lines with two spaces
+        const n = std.mem.count(u8, raw, "\n");
+        const text = self.gpa.alloc(u8, raw.len + n) catch return;
+        var k: usize = 0;
+        for (raw) |c| {
+            if (c == '\n') {
+                text[k] = ' ';
+                text[k + 1] = ' ';
+                k += 2;
+            } else {
+                text[k] = c;
+                k += 1;
+            }
+        }
         if (self.msg) |m| self.gpa.free(m.text);
         self.msg = .{ .text = text, .bad = bad, .until_ms = sys.monoMs() + 4000 };
+    }
+
+    /// Ignores key presses for `ms` milliseconds (after a quick command
+    /// moved the cursor, so that the rest of the typed keys do not leak).
+    pub fn blockInput(self: *FM, ms: i64) void {
+        self.block_input_until = sys.monoMs() + ms;
     }
 
     pub fn clearMessage(self: *FM) void {
@@ -303,6 +362,10 @@ pub const FM = struct {
         const c = self.zone.local(sys.realtime());
         const ts = timefmt.strftime(&tb, "%H:%M:%S", c);
         const line = std.fmt.allocPrint(self.gpa, "{s} {s} Notification: {s}", .{ ts, level, text }) catch return;
+        if (self.log_fd >= 0) {
+            sys.writeAll(self.log_fd, line) catch {};
+            sys.writeAll(self.log_fd, "\n") catch {};
+        }
         if (self.log.items.len >= 1000) self.gpa.free(self.log.orderedRemove(0));
         self.log.append(self.gpa, line) catch self.gpa.free(line);
     }
@@ -324,7 +387,11 @@ pub const FM = struct {
 
     pub fn settingsFor(self: *FM, path: []const u8) config.Settings {
         if (!self.cfg.hasLocalRules()) return self.cfg.global;
-        return self.cfg.forPath(path, self.tags.get(path));
+        return self.cfg.forPath(path, self.tagOf(path));
+    }
+
+    fn tagOf(self: *FM, path: []const u8) ?u21 {
+        return if (self.tags.get(path)) |t| t else null;
     }
 
     fn hiddenRe(self: *FM) ?*const regex.Regex {
@@ -368,7 +435,8 @@ pub const FM = struct {
         if (d.loading) return;
         const s = self.settingsFor(d.path);
         const job = self.gpa.create(LoadJob) catch return;
-        d.load_gen +%= 1;
+        self.load_counter +%= 1;
+        d.load_gen = self.load_counter;
         job.* = .{
             .job = .{ .run = LoadJob.run, .finish = LoadJob.finish },
             .gpa = self.gpa,
@@ -598,11 +666,13 @@ pub const FM = struct {
         var it = self.dirs.valueIterator();
         outer: while (it.next()) |dp| {
             const d = dp.*;
-            if (age_ms >= 0 and now - d.last_used_ms < age_ms) continue;
-            if (d.loading) continue;
-            if (d.marked_count > 0 or d.hasFilters() or d.flat != 0) continue;
-            for (self.tabs.values()) |t| {
-                if (util.isUnder(t.path, d.path)) continue :outer;
+            if (age_ms >= 0) {
+                if (now - d.last_used_ms < age_ms) continue;
+                if (d.loading) continue;
+                if (d.marked_count > 0 or d.hasFilters() or d.flat != 0) continue;
+                for (self.tabs.values()) |t| {
+                    if (std.mem.eql(u8, t.path, d.path) or util.isUnder(t.path, d.path)) continue :outer;
+                }
             }
             victims.append(self.gpa, d) catch break;
         }
@@ -634,17 +704,17 @@ pub const FM = struct {
             while (it.next()) |d| d.*.content_outdated = true;
         }
         if (changed.isSet(F("colorscheme"))) {
-            if (colorscheme.Scheme.init(self.cfg.eff.colorscheme, !self.ui.colors256())) |sch| {
+            if (colorscheme.Scheme.init(self.cfg.eff.colorscheme, !self.ui.hasBrightColors())) |sch| {
                 self.scheme = sch;
             } else {
                 self.notifyBad("Colorscheme {s} not found.", .{self.cfg.eff.colorscheme});
             }
         }
         if (changed.isSet(F("max_history_size"))) {
-            for (self.tabs.values()) |t| t.history.maxlen = self.cfg.eff.max_history_size;
+            for (self.tabs.values()) |t| t.history.maxlen = histLen(self.cfg.eff.max_history_size);
         }
         if (changed.isSet(F("max_console_history_size"))) {
-            self.console.backup.maxlen = self.cfg.eff.max_console_history_size;
+            self.console.backup.maxlen = histLen(self.cfg.eff.max_console_history_size);
         }
         if (changed.isSet(F("preview_images")) or changed.isSet(F("preview_images_method")) or
             changed.isSet(F("syntax_highlighting")) or changed.isSet(F("preview_hex")) or
@@ -689,7 +759,7 @@ pub const FM = struct {
 
     /// Hook run whenever the current directory or its contents change.
     fn afterThisdirChange(self: *FM) void {
-        self.cfg.setCurrentPath(self.thistab().path, self.tags.get(self.thistab().path));
+        self.cfg.setCurrentPath(self.thistab().path, self.tagOf(self.thistab().path));
         self.applySettingChanges();
     }
 
@@ -808,7 +878,7 @@ pub const FM = struct {
             }
         } else {
             const start = if (previous) |p| p.path else self.home;
-            const tab = Tab.create(self.gpa, start, self.cfg.eff.max_history_size) catch return;
+            const tab = Tab.create(self.gpa, start, histLen(self.cfg.eff.max_history_size)) catch return;
             self.tabs.put(self.gpa, name, tab) catch {
                 tab.destroy(self.gpa);
                 return;
@@ -1165,27 +1235,34 @@ pub const FM = struct {
     }
 
     /// ranger's mark_files(all, toggle, val, movedown, narg).
-    pub fn markFiles(self: *FM, all: bool, toggle: bool, val_in: ?bool, movedown_in: ?bool, narg: ?i64) void {
+    pub fn markFiles(self: *FM, all_in: bool, toggle: bool, val_in: ?bool, movedown_in: ?bool, narg: ?i64) void {
         const cwd = self.thisdir();
         if (!cwd.accessible or !cwd.content_loaded) return;
-        const val = val_in orelse true;
+        var all = all_in;
         const movedown = movedown_in orelse !all;
+        if (val_in == null and !toggle) return;
+        const val = val_in orelse false;
+        var n: i64 = 1;
+        if (narg) |q| {
+            n = q;
+            all = false;
+        }
         if (all) {
             if (toggle) cwd.markAll(null) else cwd.markAll(val);
             if (self.mode == .visual) self.changeMode(.normal);
-        } else {
-            if (cwd.len() == 0) return;
+        } else if (n > 0) {
             const start = cwd.pointer;
-            const n: usize = if (narg) |q| @intCast(@max(1, q)) else 1;
-            const end = @min(start + n, cwd.len());
-            for (start..end) |i| {
+            const end = @min(start + @as(usize, @intCast(n)), cwd.len());
+            var i = start;
+            while (i < end) : (i += 1) {
                 const e = cwd.at(i);
                 cwd.setMark(e, if (toggle) !e.marked else val);
             }
-            if (movedown) {
-                self.move(null, &.{.{ .key = "down", .value = "1" }}, true);
-                if (n > 1) cwd.setPointer(end);
-            }
+        }
+        if (movedown) {
+            var nb: [24]u8 = undefined;
+            const ns = std.fmt.bufPrint(&nb, "{d}", .{n}) catch "1";
+            self.move(null, &.{.{ .key = "down", .value = ns }}, true);
         }
     }
 
@@ -1286,7 +1363,7 @@ pub const FM = struct {
         self.do_cut = false;
     }
 
-    fn bufferAdd(self: *FM, path: []const u8) void {
+    pub fn bufferAdd(self: *FM, path: []const u8) void {
         if (self.copy_buffer.contains(path)) return;
         const k = self.gpa.dupe(u8, path) catch return;
         self.copy_buffer.put(self.gpa, k, {}) catch self.gpa.free(k);
@@ -1301,17 +1378,21 @@ pub const FM = struct {
         self.copy_buffer.clearRetainingCapacity();
     }
 
-    pub fn paste(self: *FM, overwrite: bool, append: bool, dest_in: ?[]const u8) void {
+    /// ranger's paste. With `keep_ext`, conflicting names become
+    /// `name_.ext`, `name_0.ext`, ... (paste_ext) instead of `name.ext_`.
+    pub fn pasteEx(self: *FM, overwrite: bool, append: bool, dest_in: ?[]const u8, keep_ext: bool) void {
         const dest = dest_in orelse self.thistab().path;
         if (!sys.isDir(dest)) {
             self.notifyBad("Failed to paste. The destination is invalid.", .{});
             return;
         }
-        if (self.copy_buffer.count() == 0) return;
-        const kind: fileops.Kind = if (self.do_cut) .move else .copy;
-        const t = fileops.Task.create(self.gpa, kind, self.copy_buffer.keys(), dest, overwrite) catch return;
-        if (self.do_cut) self.clearCopyBuffer();
-        self.runner.add(t, append);
+        if (self.copy_buffer.count() > 0) {
+            const kind: fileops.Kind = if (self.do_cut) .move else .copy;
+            const t = fileops.Task.create(self.gpa, kind, self.copy_buffer.keys(), dest, overwrite) catch return;
+            t.keep_ext = keep_ext;
+            if (self.do_cut) self.clearCopyBuffer();
+            self.runner.add(t, append);
+        }
         self.do_cut = false;
     }
 
@@ -1370,15 +1451,19 @@ pub const FM = struct {
         }
     }
 
+    /// ranger's FM.mkdir: os.makedirs(join(thisdir, name)).
     pub fn mkdir(self: *FM, name: []const u8) void {
-        const p = util.resolve(self.gpa, self.thistab().path, name) catch return;
+        const p = if (name.len > 0 and name[0] == '/')
+            self.gpa.dupe(u8, name) catch return
+        else
+            util.join(self.gpa, self.thisdir().path, name) catch return;
         defer self.gpa.free(p);
-        if (sys.exists(p)) {
-            self.notifyBad("file/directory exists!", .{});
+        if (sys.lstat(p)) |_| {
+            self.notifyBad("File exists: '{s}'", .{p});
             return;
-        }
+        } else |_| {}
         sys.mkdirAll(p, 0o777) catch |e| {
-            self.notifyBad("{s}", .{sys.describe(e)});
+            self.notifyBad("{s}: '{s}'", .{ sys.describe(e), p });
             return;
         };
         self.markOutdated(util.dirname(p));
@@ -1459,112 +1544,118 @@ pub const FM = struct {
     // ------------------------------------------------------------------
     // searching
 
+    /// ranger's search_file: remembers the text (a case-insensitive regex
+    /// unless `use_regex` is false) and jumps to the next match.
     pub fn searchFile(self: *FM, text: []const u8, offset: isize, use_regex: bool) bool {
-        const tab = self.thistab();
-        if (tab.last_search) |s| self.gpa.free(s);
-        tab.last_search = self.gpa.dupe(u8, text) catch null;
-        self.search_method = "search";
-        var pattern: []const u8 = text;
-        var owned: ?[]u8 = null;
-        defer if (owned) |o| self.gpa.free(o);
-        if (!use_regex) {
-            owned = regex.escape(self.gpa, text) catch return false;
-            pattern = owned.?;
+        if (use_regex) {
+            const re = regex.Regex.compile(self.gpa, text, true) catch return false;
+            self.thistab().setLastSearch(self.gpa, .{ .re = re });
+        } else {
+            const t = self.gpa.dupe(u8, text) catch return false;
+            self.thistab().setLastSearch(self.gpa, .{ .text = t });
         }
-        var re = regex.Regex.compile(self.gpa, pattern, true) catch return false;
-        defer re.deinit();
-        const cwd = self.thisdir();
-        const n = cwd.len();
-        if (n == 0) return false;
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const idx: usize = @intCast(@mod(@as(isize, @intCast(cwd.pointer)) + offset + @as(isize, @intCast(i)), @as(isize, @intCast(n))));
-            if (re.isMatch(cwd.at(idx).basename())) {
-                cwd.setPointer(idx);
-                return true;
-            }
-        }
-        return false;
+        _ = self.searchNext("search", offset, true);
+        return true;
     }
 
+    const search_orders = [_][]const u8{ "search", "tag", "size", "mimetype", "ctime", "mtime", "atime" };
+
+    /// ranger's set_search_method (the direction is not stored).
     pub fn setSearchMethod(self: *FM, order: []const u8, forward: bool) void {
-        const known = [_][]const u8{ "search", "tag", "size", "mimetype", "ctime", "mtime", "atime" };
-        for (known) |k| {
+        _ = forward;
+        for (search_orders) |k| {
             if (std.mem.eql(u8, k, order)) {
                 self.search_method = k;
-                self.search_forward = forward;
                 return;
             }
         }
     }
 
-    pub fn searchNext(self: *FM, order_in: ?[]const u8, offset: isize, forward_in: ?bool) void {
-        const order = order_in orelse self.search_method;
-        var forward = forward_in orelse self.search_forward;
+    /// ranger's search_next: `search` and `tag` look for the next matching
+    /// entry; the other orders cycle through the entries sorted by a key.
+    pub fn searchNext(self: *FM, order_in: ?[]const u8, offset: isize, forward: bool) bool {
+        var order = self.search_method;
+        if (order_in) |o| {
+            self.setSearchMethod(o, forward);
+            order = o;
+        }
         const cwd = self.thisdir();
-        if (std.mem.eql(u8, order, "search")) {
-            const text = self.thistab().last_search orelse return;
-            const t = self.gpa.dupe(u8, text) catch return;
-            defer self.gpa.free(t);
-            _ = self.searchFile(t, offset, true);
-            return;
-        }
-        if (!cwd.content_loaded or cwd.len() == 0) return;
-        if (std.mem.eql(u8, order, "tag")) {
-            // cycle through tagged entries in list order
-            const n = cwd.len();
-            var i: usize = 1;
-            while (i <= n) : (i += 1) {
-                const idx: usize = @intCast(@mod(@as(isize, @intCast(cwd.pointer)) + offset * @as(isize, @intCast(i)), @as(isize, @intCast(n))));
-                var pb: [sys.PATH_MAX]u8 = undefined;
-                if (self.tags.get(cwd.entryPath(cwd.at(idx), &pb)) != null) {
-                    cwd.setPointer(idx);
-                    return;
-                }
-            }
-            return;
-        }
-        // size / mimetype / ctime / mtime / atime: a cycle list sorted by the key
-        const Key = enum { size, mimetype, ctime, mtime, atime };
-        const key = std.meta.stringToEnum(Key, order) orelse return;
-        if (key == .size or key == .ctime or key == .mtime or key == .atime) forward = !forward;
-        var order_list: std.ArrayList(u32) = .empty;
-        defer order_list.deinit(self.gpa);
-        for (0..cwd.len()) |i| order_list.append(self.gpa, @intCast(i)) catch return;
-        const Ctx = struct {
-            d: *Directory,
-            key: Key,
-            fn val(c: @This(), i: u32) i128 {
-                const e = c.d.at(i);
-                return switch (c.key) {
-                    .size => @intCast(e.size()),
-                    .ctime => e.st.ctime,
-                    .mtime => e.st.mtime,
-                    .atime => e.st.atime,
-                    .mimetype => 0,
+        const is_search = std.mem.eql(u8, order, "search");
+        if (is_search or std.mem.eql(u8, order, "tag")) {
+            const ls: ?*const LastSearch = if (self.thistab().last_search) |*x| x else null;
+            if (is_search and ls == null) return false;
+            if (!cwd.content_loaded) return false;
+            const n: isize = @intCast(cwd.len());
+            var x: isize = 0;
+            while (x < n - 1) : (x += 1) {
+                const step = x + offset;
+                const p: isize = @intCast(cwd.pointer);
+                const idx: usize = @intCast(@mod(if (forward) p + step else p - step, n));
+                const e = cwd.at(idx);
+                const hit = if (is_search) ls.?.matches(e.basename()) else blk: {
+                    var pb: [sys.PATH_MAX]u8 = undefined;
+                    var rb: [sys.PATH_MAX]u8 = undefined;
+                    const full = cwd.entryPath(e, &pb);
+                    const real = if (e.is_link) (sys.realpath(full, &rb) catch full) else full;
+                    break :blk self.tags.get(real) != null;
                 };
-            }
-            fn lt(c: @This(), a: u32, b: u32) bool {
-                if (c.key == .mimetype) {
-                    const ma = mime.guessFromName(c.d.at(a).name) orelse "";
-                    const mb = mime.guessFromName(c.d.at(b).name) orelse "";
-                    return std.mem.order(u8, ma, mb) == .lt;
+                if (hit) {
+                    cwd.setPointer(idx);
+                    return true;
                 }
-                return c.val(a) < c.val(b);
             }
-        };
-        std.mem.sort(u32, order_list.items, Ctx{ .d = cwd, .key = key }, Ctx.lt);
-        if (!forward) std.mem.reverse(u32, order_list.items);
-        const cur = std.mem.findScalar(u32, order_list.items, @intCast(cwd.pointer)) orelse 0;
-        const n: isize = @intCast(order_list.items.len);
-        const next: usize = @intCast(@mod(@as(isize, @intCast(cur)) + offset, n));
-        cwd.setPointer(order_list.items[next]);
+            return false;
+        }
+        const Key = enum { size, mimetype, ctime, mtime, atime };
+        const key = std.meta.stringToEnum(Key, order) orelse return false;
+        if (!cwd.content_loaded) return false;
+        if (order_in != null or cwd.cycle_list.items.len == 0) {
+            // a list sorted (stable) by the key; the first entry is selected
+            cwd.cycle_list.clearRetainingCapacity();
+            const files = cwd.files.items;
+            cwd.cycle_list.appendSlice(self.gpa, files) catch return false;
+            const Ctx = struct {
+                d: *Directory,
+                key: Key,
+                fn val(c: @This(), i: u32) i128 {
+                    const e = &c.d.listing.?.entries[i];
+                    return switch (c.key) {
+                        .size => -@as(i128, e.size()),
+                        .ctime => -@as(i128, if (e.stat_ok) e.st.ctime else 0),
+                        .mtime => -@as(i128, if (e.stat_ok) e.st.mtime else 0),
+                        .atime => -@as(i128, if (e.stat_ok) e.st.atime else 0),
+                        .mimetype => 0,
+                    };
+                }
+                fn lt(c: @This(), a: u32, b: u32) bool {
+                    if (c.key == .mimetype) {
+                        const ea = &c.d.listing.?.entries[a];
+                        const eb = &c.d.listing.?.entries[b];
+                        const ma = mime.guessFromName(ea.name) orelse "";
+                        const mb = mime.guessFromName(eb.name) orelse "";
+                        return std.mem.order(u8, ma, mb) == .lt;
+                    }
+                    return c.val(a) < c.val(b);
+                }
+            };
+            std.mem.sort(u32, cwd.cycle_list.items, Ctx{ .d = cwd, .key = key }, Ctx.lt);
+            cwd.cycle_pos = 0;
+        } else {
+            const len = cwd.cycle_list.items.len;
+            cwd.cycle_pos = if (forward) (cwd.cycle_pos + 1) % len else (cwd.cycle_pos + len - 1) % len;
+        }
+        if (cwd.cycle_list.items.len == 0) return false;
+        const target = cwd.cycle_list.items[cwd.cycle_pos];
+        if (std.mem.findScalar(u32, cwd.files.items, target)) |pos| cwd.setPointer(pos);
+        return false;
     }
 
     // ------------------------------------------------------------------
     // console / pager helpers
 
+    /// ranger's open_console (visual mode ends first).
     pub fn openConsole(self: *FM, string: []const u8, prompt: ?[]const u8, position: ?usize) void {
+        self.changeMode(.normal);
         self.clearMessage();
         self.console.open(string, prompt, position);
     }
@@ -1737,9 +1828,9 @@ pub const FM = struct {
         }
         const detach = has(flags, 'f') or has(flags, 't');
         if (detach) {
-            _ = self.spawn(full[0..fc], .{ .detach = true });
+            _ = self.spawnEx(full[0..fc], .{ .detach = true });
         } else {
-            const code = self.spawn(full[0..fc], .{ .toggle_ui = true });
+            const code = self.spawnEx(full[0..fc], .{ .toggle_ui = true });
             if (code) |c| {
                 if (c != 0) self.notifyBad("Command '{s}' returned non-zero exit status {d}.", .{ command, c });
             }
@@ -1786,9 +1877,16 @@ pub const FM = struct {
     pub fn runShell(self: *FM, action: []const u8, fl: ShellFlags) void {
         var shell: []const u8 = self.env.get("SHELL") orelse "/bin/sh";
         if (std.mem.find(u8, shell, "fish") != null or shell.len == 0) shell = "/bin/sh";
-        var cmd: []const u8 = action;
-        var owned: ?[]u8 = null;
-        defer if (owned) |o| self.gpa.free(o);
+        self.runArgv(&.{ shell, "-c", action }, fl, action);
+    }
+
+    /// ranger's Runner with flags (f: fork, w: wait for enter, p: output to
+    /// the pager, s: silent, r: sudo, t: new terminal) for an argv.
+    pub fn runArgv(self: *FM, core: []const []const u8, fl: ShellFlags, title: []const u8) void {
+        if (core.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
         var toggle_ui = true;
         var wait = true;
         if (fl.p) {
@@ -1801,18 +1899,18 @@ pub const FM = struct {
             wait = false;
         }
         const wait_for_enter = fl.w and !fl.p and wait;
+        var argv: std.ArrayList([]const u8) = .empty;
+        argv.appendSlice(a, core) catch return;
         if (fl.r) {
             if (!self.rifle.hasExecutable("sudo")) {
                 self.notifyBad("Can not run with 'r' flag, sudo is not installed!", .{});
                 return;
             }
-            owned = std.fmt.allocPrint(self.gpa, "sudo {s}{s}", .{ if (fl.f) "-b " else "", action }) catch return;
-            cmd = owned.?;
+            const pre: []const []const u8 = if (fl.f) &.{ "sudo", "-b" } else &.{"sudo"};
+            argv.insertSlice(a, 0, pre) catch return;
             toggle_ui = true;
             wait = true;
         }
-        var argv: [6][]const u8 = undefined;
-        var n: usize = 0;
         if (fl.t) {
             if (self.env.get("DISPLAY") == null and self.env.get("WAYLAND_DISPLAY") == null) {
                 self.notifyBad("Can not run with 't' flag, no display found!", .{});
@@ -1822,29 +1920,55 @@ pub const FM = struct {
                 self.notifyBad("Can not determine terminal command. Please set $TERMCMD.", .{});
                 return;
             };
-            argv[0] = tc.term;
-            argv[1] = "-e";
-            n = 2;
+            argv.insertSlice(a, 0, &.{ tc.term, "-e" }) catch return;
             toggle_ui = false;
             wait = false;
         }
-        argv[n] = shell;
-        argv[n + 1] = "-c";
-        argv[n + 2] = cmd;
-        n += 3;
         if (fl.p) {
-            self.spawnCapture(argv[0..n], cmd);
+            self.spawnCapture(argv.items, title);
             return;
         }
         if (fl.f and !fl.r) {
-            _ = self.spawn(argv[0..n], .{ .detach = true });
+            _ = self.spawnEx(argv.items, .{ .detach = true, .devnull = fl.s });
             return;
         }
-        if (fl.t) {
-            _ = self.spawn(argv[0..n], .{ .detach = true });
-            return;
+        _ = self.spawnEx(argv.items, .{ .toggle_ui = toggle_ui, .wait = wait, .devnull = fl.s, .press_enter = wait_for_enter });
+    }
+
+    /// Runs a program with `input` on its stdin (clipboard tools for
+    /// yank). True if it exited with status 0.
+    pub fn pipeTo(self: *FM, argv: []const []const u8, input: []const u8) bool {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cargv = buildArgv(a, argv) catch return false;
+        const envp = self.buildEnvp(a) catch return false;
+        var path_buf: [sys.PATH_MAX]u8 = undefined;
+        const exe = resolveExecutable(self.env.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin", argv[0], &path_buf) orelse return false;
+        const fds = sys.pipe() catch return false;
+        const pid = sys.fork() catch {
+            sys.close(fds[0]);
+            sys.close(fds[1]);
+            return false;
+        };
+        if (pid == 0) {
+            childSetup(true);
+            sys.dup2(fds[0], 0) catch {};
+            sys.close(fds[0]);
+            sys.close(fds[1]);
+            sys.execve(exe, cargv, envp) catch {};
+            sys.exit(127);
         }
-        _ = self.spawnEx(argv[0..n], .{ .toggle_ui = toggle_ui, .wait = wait, .devnull = fl.s, .press_enter = wait_for_enter });
+        sys.close(fds[0]);
+        sys.writeAll(fds[1], input) catch {};
+        sys.close(fds[1]);
+        while (true) {
+            const r = sys.waitpid(pid, 0) catch |e| {
+                if (e == error.Interrupted) continue;
+                return false;
+            };
+            return r.exited() and r.exitCode() == 0;
+        }
     }
 
     pub const SpawnOpts = struct {
@@ -1854,10 +1978,6 @@ pub const FM = struct {
         devnull: bool = false,
         press_enter: bool = false,
     };
-
-    fn spawn(self: *FM, argv: []const []const u8, opts: SpawnOpts) ?u8 {
-        return self.spawnEx(argv, opts);
-    }
 
     /// Builds a NUL-terminated argv/envp (before forking: the child must not
     /// allocate) and runs the program.
@@ -1880,7 +2000,7 @@ pub const FM = struct {
                 const pid2 = sys.fork() catch sys.exit(1);
                 if (pid2 == 0) {
                     childSetup(true);
-                    _ = sys.execve(exe, cargv, envp);
+                    sys.execve(exe, cargv, envp) catch {};
                     sys.exit(127);
                 }
                 sys.exit(0);
@@ -1892,16 +2012,12 @@ pub const FM = struct {
         if (opts.toggle_ui) self.ui.suspendTerminal();
         defer if (opts.toggle_ui) self.ui.resumeTerminal();
         // the parent ignores job-control interrupts while the child runs
-        sys.setSignalIgnore(.INT);
-        sys.setSignalIgnore(.QUIT);
-        defer {
-            sys.setSignalDefault(.INT);
-            sys.setSignalDefault(.QUIT);
-        }
+        signals.ignoreInterrupts();
+        defer signals.restoreInterrupts();
         const pid = sys.fork() catch return null;
         if (pid == 0) {
             childSetup(opts.devnull);
-            _ = sys.execve(exe, cargv, envp);
+            sys.execve(exe, cargv, envp) catch {};
             const msg = "zranger: exec failed\n";
             _ = sys.write(2, msg) catch {};
             sys.exit(127);
@@ -1969,7 +2085,7 @@ pub const FM = struct {
     };
 
     /// The `p` flag: output goes to the built-in pager (ranger pipes it to less).
-    fn spawnCapture(self: *FM, argv: []const []const u8, title: []const u8) void {
+    pub fn spawnCapture(self: *FM, argv: []const []const u8, title: []const u8) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1994,7 +2110,7 @@ pub const FM = struct {
             const nul = sys.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch -1;
             if (nul >= 0) sys.dup2(nul, 0) catch {};
             childSetup(false);
-            _ = sys.execve(exe, cargv, envp);
+            sys.execve(exe, cargv, envp) catch {};
             sys.exit(127);
         }
         sys.close(fds[1]);
@@ -2084,6 +2200,8 @@ pub const FM = struct {
         self.running = false;
     }
 
+    /// ranger's reset: drops every directory object and preview, reloads
+    /// the current directory, the metadata and rifle.conf.
     pub fn reset(self: *FM) void {
         const old = self.gpa.dupe(u8, self.thistab().path) catch return;
         defer self.gpa.free(old);
@@ -2091,8 +2209,17 @@ pub const FM = struct {
         self.garbageCollect(-1);
         _ = self.enterDir(old, false, true);
         self.changeMode(.normal);
+        self.cmds.meta.reset(self.gpa);
         commands.reloadRifle(self);
         self.tags.sync();
+    }
+
+    /// Applies the filters of `d` right away (quick commands such as scout
+    /// need the result before the next draw).
+    pub fn refilterNow(self: *FM, d: *Directory) void {
+        if (!d.content_loaded) return;
+        const s = self.settingsFor(d.path);
+        d.refilter(&s, self.hiddenRe());
     }
 
     pub fn reloadCwd(self: *FM) void {
@@ -2189,11 +2316,15 @@ pub const PathwayIter = struct {
 
 fn buildArgv(a: Allocator, argv: []const []const u8) ![*:null]const ?[*:0]const u8 {
     const out = try a.allocSentinel(?[*:0]const u8, argv.len, null);
-    for (argv, 0..) |s, i| out[i] = (try a.dupeZ(u8, s)).ptr;
+    for (argv, 0..) |s, i| out[i] = (try a.dupeSentinel(u8, s, 0)).ptr;
     return out;
 }
 
 /// Finds `name` in PATH (or uses it as is when it contains a slash).
+pub fn histLen(v: ?u32) ?usize {
+    return if (v) |x| x else null;
+}
+
 pub fn resolveExecutable(path_env: []const u8, name: []const u8, buf: *[sys.PATH_MAX]u8) ?[*:0]const u8 {
     if (std.mem.findScalar(u8, name, '/') != null) {
         if (name.len >= buf.len) return null;
@@ -2204,7 +2335,7 @@ pub fn resolveExecutable(path_env: []const u8, name: []const u8, buf: *[sys.PATH
     var it = std.mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
         const d = if (dir.len == 0) "." else dir;
-        const full = std.fmt.bufPrintZ(buf, "{s}/{s}", .{ d, name }) catch continue;
+        const full = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ d, name }, 0) catch continue;
         if (sys.access(full, sys.X_OK) and !sys.isDir(full)) return full.ptr;
     }
     return null;
@@ -2222,6 +2353,8 @@ fn childSetup(devnull: bool) void {
         sys.dup2(r, 0) catch {};
         sys.dup2(w, 1) catch {};
         sys.dup2(w, 2) catch {};
+        if (r > 2) sys.close(r);
+        if (w > 2) sys.close(w);
     }
 }
 

@@ -621,11 +621,9 @@ fn listRar5(o: *Out, data: []const u8) !void {
         const hstart = p;
         const htype = readVint(data, &p) orelse return;
         const hflags = readVint(data, &p) orelse return;
-        var extra: u64 = 0;
         var dsize: u64 = 0;
-        if (hflags & 1 != 0) extra = readVint(data, &p) orelse return;
+        if (hflags & 1 != 0) _ = readVint(data, &p) orelse return; // extra area size
         if (hflags & 2 != 0) dsize = readVint(data, &p) orelse return;
-        _ = extra;
         if (htype == 2) {
             // file header
             const fflags = readVint(data, &p) orelse return;

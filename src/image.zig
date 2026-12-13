@@ -446,7 +446,10 @@ pub fn decodePng(gpa: Allocator, data: []const u8) !*Image {
     @memset(raw, 0);
     {
         var in: std.Io.Reader = .fixed(idat.items);
-        var dec: flate.Decompress = .init(&in, .zlib, &.{});
+        // the decompressor keeps its history window in this buffer
+        const window = try gpa.alloc(u8, flate.max_window_len);
+        defer gpa.free(window);
+        var dec: flate.Decompress = .init(&in, .zlib, window);
         // A truncated stream leaves the rest of the image transparent black.
         dec.reader.readSliceAll(raw) catch {};
     }
@@ -1589,7 +1592,7 @@ fn lzwDecode(data: []const u8, mcs_in: u8, out: []u8) void {
                 o += 1;
             }
         }
-        if (next == (@as(u16, 1) << code_size) and code_size < 12) code_size += 1;
+        if (next == (@as(u16, 1) << @as(u4, @intCast(code_size))) and code_size < 12) code_size += 1;
         prev = code;
     }
 }

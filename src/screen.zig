@@ -90,6 +90,9 @@ pub const Screen = struct {
     force_full: bool = true,
     color_mode: ColorMode = .ansi256,
     cursor_visible: bool = false,
+    /// Move the (possibly hidden) cursor to cursor_x/cursor_y after a frame,
+    /// like ranger does, so screen readers and terminals can follow it.
+    cursor_place: bool = false,
     cursor_x: u16 = 0,
     cursor_y: u16 = 0,
     out: std.ArrayList(u8) = .empty,
@@ -265,6 +268,12 @@ pub const Screen = struct {
         s.cursor_x = @intCast(@min(x, s.width -| 1));
         s.cursor_y = @intCast(@min(y, s.height -| 1));
         s.cursor_visible = visible;
+        s.cursor_place = true;
+    }
+
+    pub fn resetCursor(s: *Screen) void {
+        s.cursor_visible = false;
+        s.cursor_place = false;
     }
 
     // -- rendering ---------------------------------------------------------
@@ -377,8 +386,9 @@ pub const Screen = struct {
             try s.out.appendSlice(a, s.post.items);
             s.post.clearRetainingCapacity();
         }
-        if (s.cursor_visible) {
-            try s.out.print(a, "\x1b[{d};{d}H\x1b[?25h", .{ @as(u32, s.cursor_y) + 1, @as(u32, s.cursor_x) + 1 });
+        if (s.cursor_place) {
+            try s.out.print(a, "\x1b[{d};{d}H", .{ @as(u32, s.cursor_y) + 1, @as(u32, s.cursor_x) + 1 });
+            if (s.cursor_visible) try s.out.appendSlice(a, "\x1b[?25h");
         }
         try s.out.appendSlice(a, "\x1b[?2026l");
         return s.out.items;

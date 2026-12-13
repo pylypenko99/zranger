@@ -726,7 +726,8 @@ pub fn fork() Error!pid_t {
     return @intCast(r);
 }
 
-pub fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) Error {
+/// Returns only on failure.
+pub fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) Error!noreturn {
     return errorFromErrno(linux.errno(linux.execve(path, argv, envp)));
 }
 
